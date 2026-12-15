@@ -37,6 +37,19 @@ The assistant is called **Pip** for now.
   Pip's reply). **Scroll up** to see earlier messages.
 - The text box and Send/Clear buttons are at the bottom for replying to Pip.
 
+### Step 3: Pip remembers people (`memory.py`)
+
+- Pip starts by asking **"Who is talking?"** Click your name, or type it if you are new.
+- Start a message with **"Remember that..."** to save a fact, for example
+  "Remember that I like gardening". Pip knows your saved facts the next time you chat.
+- Say **"Update my information"** (or "Update this information for me") to change a saved
+  fact. Pip lists your facts; type the number of one, then type the new version.
+  Type "cancel" to stop.
+- Each person has their own facts. **Chats are not saved**, only names and facts.
+- Everything is stored in one SQLite file on your computer, `pip_memory.db`. It is not
+  encrypted and there is no password, so do not save private health or bank details.
+- To talk as someone else, close Pip and open it again.
+
 ---
 
 ## Requirements
@@ -76,6 +89,7 @@ You can change these with environment variables:
 |------------------|--------------------------|-----------------------------|
 | `ELDER_AI_MODEL` | `gemma4:e2b`             | Which Ollama model to use   |
 | `OLLAMA_URL`     | `http://localhost:11434` | Where the Ollama server is  |
+| `ELDER_AI_DB`    | `pip_memory.db` (next to `chatbot.py`) | Where names and facts are saved |
 
 Example: `ELDER_AI_MODEL=gemma4:e4b python chatbot.py`
 
@@ -86,6 +100,7 @@ Example: `ELDER_AI_MODEL=gemma4:e4b python chatbot.py`
 ```
 Elder-AI-Chatbot/
 ├── chatbot.py        # Chat window, Pip's animated face, and the local Gemma 4 connection
+├── memory.py         # Saves people and their facts in a local database
 ├── requirements.txt  # Python dependencies
 └── README.md         # This file
 ```
