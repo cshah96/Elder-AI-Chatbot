@@ -7,6 +7,10 @@ and the chat sits underneath it.
 The model is served locally by Ollama (https://ollama.com). Nothing is sent to
 the internet: every message goes to the Ollama server running on this machine.
 
+Pip first asks who is talking, then loads the facts saved for that person (see
+memory.py). Saying "remember that ..." saves a new fact, and "update my
+information" changes one. Chats are not saved.
+
 Run:
     python chatbot.py
 """
@@ -16,6 +20,8 @@ import math
 import os
 import queue
 import random
+import re
+import sqlite3
 import threading
 import time
 import tkinter as tk
@@ -23,11 +29,17 @@ from tkinter import scrolledtext
 
 import requests
 
+from memory import Memory, fact_to_remember, wants_update
+
 # ---------------------------------------------------------------------------
 # Configuration (can be overridden with environment variables)
 # ---------------------------------------------------------------------------
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
 MODEL_NAME = os.environ.get("ELDER_AI_MODEL", "gemma4:e2b")
+DB_PATH = os.environ.get(
+    "ELDER_AI_DB",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "pip_memory.db"),
+)
 
 SYSTEM_PROMPT = (
     "Your name is Pip. You are a kind, patient and friendly assistant for older adults. "
@@ -44,6 +56,16 @@ INPUT_BG = "#1a1a1a"
 BUTTON_BG = "#333333"
 FONT = ("Helvetica", 14)
 FONT_BOLD = ("Helvetica", 14, "bold")
+FONT_TITLE = ("Helvetica", 24, "bold")
+BUTTON_STYLE = dict(
+    bg=BUTTON_BG,
+    fg=FG_COLOR,
+    activebackground="#555555",
+    activeforeground=FG_COLOR,
+    font=FONT,
+    relief=tk.FLAT,
+    padx=12,
+)
 
 # Pip's face
 FACE_SIZE = 200          # diameter of the face in pixels
@@ -54,6 +76,26 @@ CHEEK_COLOR = "#FFC9D6"
 MOUTH_INSIDE = "#5A2A2A"
 FRAME_MS = 33            # about 30 frames per second
 BLINK_SECONDS = 0.18     # how long one blink takes
+
+
+def build_system_prompt(name: str, facts: list[str]) -> str:
+    """Pip's instructions, plus who Pip is talking to and what it knows about them."""
+    prompt = (
+        f"{SYSTEM_PROMPT}\n\n"
+        f"You are talking with {name}. You can only save something for next time when "
+        "they start a message with 'Remember that'. If they want you to remember "
+        "something, tell them to say it that way. You cannot change saved facts "
+        "yourself. If they want to change one, tell them to say 'Update my information'."
+    )
+    if facts:
+        prompt += (
+            f"\n\nThese are facts {name} asked you to remember, in {name}'s own words "
+            f"('I' and 'my' mean {name}). Use them when they are helpful:\n"
+            + "\n".join(f"- {fact}" for fact in facts)
+        )
+    else:
+        prompt += f"\n\nYou have no saved facts about {name} yet."
+    return prompt
 
 
 class OllamaChat:
@@ -88,6 +130,9 @@ class OllamaChat:
                     break
 
         self.messages.append({"role": "assistant", "content": "".join(reply_parts)})
+
+    def set_system_prompt(self, system_prompt: str):
+        self.messages[0] = {"role": "system", "content": system_prompt}
 
     def reset(self):
         self.messages = self.messages[:1]  # keep only the system prompt
@@ -180,14 +225,83 @@ class PipFace:
                          outline=FEATURE_COLOR, width=6)
 
 
+class WhoScreen:
+    """The first screen: pick your name, or add yourself if you are new."""
+
+    def __init__(self, root: tk.Tk, memory: Memory, on_chosen):
+        self.memory = memory
+        self.on_chosen = on_chosen  # called with (user_id, name, is_new)
+
+        root.title("Pip - Elder AI Assistant")
+        root.geometry("800x750")
+        root.configure(bg=BG_COLOR)
+
+        self.frame = tk.Frame(root, bg=BG_COLOR)
+        self.frame.pack(fill=tk.BOTH, expand=True, padx=20, pady=10)
+        PipFace(self.frame).canvas.pack(fill=tk.X)
+        tk.Label(self.frame, text="Hello! Who is talking?", bg=BG_COLOR, fg=FG_COLOR,
+                 font=FONT_TITLE).pack(pady=(10, 20))
+
+        # One button for each person Pip already knows
+        users = memory.users()
+        names = tk.Frame(self.frame, bg=BG_COLOR)
+        names.pack()
+        for i, (user_id, name) in enumerate(users):
+            tk.Button(
+                names, text=name, width=16, wraplength=180,
+                command=lambda u=user_id, n=name: self.choose(u, n, False),
+                **BUTTON_STYLE,
+            ).grid(row=i // 3, column=i % 3, padx=6, pady=6, ipady=8, sticky="nsew")
+
+        tk.Label(self.frame, text="New here? Type your name:" if users else "Type your name:",
+                 bg=BG_COLOR, fg=FG_COLOR, font=FONT).pack(pady=(25, 5))
+        row = tk.Frame(self.frame, bg=BG_COLOR)
+        row.pack()
+        self.entry = tk.Entry(row, bg=INPUT_BG, fg=FG_COLOR, insertbackground=FG_COLOR,
+                              font=FONT, relief=tk.FLAT, width=24)
+        self.entry.pack(side=tk.LEFT, ipady=8, padx=(0, 5))
+        self.entry.bind("<Return>", lambda _e: self.add_person())
+        self.entry.focus_set()
+        tk.Button(row, text="Start", command=self.add_person, **BUTTON_STYLE).pack(side=tk.LEFT)
+
+        self.message = tk.Label(self.frame, bg=BG_COLOR, fg=FG_COLOR, font=FONT, wraplength=700)
+        self.message.pack(pady=15)
+
+    def add_person(self):
+        name = " ".join(self.entry.get().split())
+        if not name:
+            return
+        if len(name) > 40:
+            self.message.configure(text="That name is a little long. Please type a shorter one.")
+            return
+        user_id = self.memory.add_user(name)
+        if user_id is None:
+            self.message.configure(
+                text=f"I already know someone called {name}. If that is you, click your name "
+                     "above. If not, please add your last name."
+            )
+            return
+        self.choose(user_id, name, True)
+
+    def choose(self, user_id: int, name: str, is_new: bool):
+        self.frame.destroy()
+        self.on_chosen(user_id, name, is_new)
+
+
 class ChatWindow:
     """Pip's face on top, the current conversation turn below, input at the bottom."""
 
-    def __init__(self, root: tk.Tk, chat: OllamaChat):
+    def __init__(self, root: tk.Tk, chat: OllamaChat, memory: Memory,
+                 user_id: int, name: str, is_new: bool):
         self.root = root
         self.chat = chat
+        self.memory = memory
+        self.user_id = user_id
+        self.name = name
         self.events = queue.Queue()  # messages from the worker thread to the UI
         self.busy = False
+        # While updating a fact, the function that handles the next message.
+        self.next_step = None
 
         root.title(f"Pip - Elder AI Assistant ({chat.model})")
         root.geometry("800x750")
@@ -213,18 +327,9 @@ class ChatWindow:
         self.entry.bind("<Return>", lambda _e: self.send())
         self.entry.focus_set()
 
-        button_style = dict(
-            bg=BUTTON_BG,
-            fg=FG_COLOR,
-            activebackground="#555555",
-            activeforeground=FG_COLOR,
-            font=FONT,
-            relief=tk.FLAT,
-            padx=12,
-        )
-        self.send_button = tk.Button(input_frame, text="Send", command=self.send, **button_style)
+        self.send_button = tk.Button(input_frame, text="Send", command=self.send, **BUTTON_STYLE)
         self.send_button.pack(side=tk.LEFT, padx=(0, 5))
-        tk.Button(input_frame, text="Clear", command=self.clear, **button_style).pack(side=tk.LEFT)
+        tk.Button(input_frame, text="Clear", command=self.clear, **BUTTON_STYLE).pack(side=tk.LEFT)
 
         # Conversation area. It holds the whole conversation, but each new turn
         # is scrolled to the top so only the current one shows. Scroll up to
@@ -249,7 +354,15 @@ class ChatWindow:
         self.reset_history()
 
         self.start_turn()
-        self.append("Pip", "Hello! I am Pip. How can I help you today?\n\n")
+        if is_new:
+            greeting = (
+                f"Nice to meet you, {name}! I am Pip. If you want me to remember something "
+                'for next time, start with "Remember that". For example: '
+                '"Remember that I like gardening."'
+            )
+        else:
+            greeting = f"Welcome back, {name}! How can I help you today?"
+        self.append("Pip", greeting + "\n\n")
         self.root.after(50, self.process_events)
 
     # --- Conversation area helpers ---------------------------------------
@@ -301,14 +414,101 @@ class ChatWindow:
         self.entry.delete(0, tk.END)
         self.start_turn()
         self.append("You", text + "\n\n")
+        if self.next_step:
+            self.continue_update(text)
+            return
+        fact = fact_to_remember(text)
+        if fact:
+            self.remember(fact)
+            return
+        if wants_update(text):
+            self.start_update()
+            return
         self.append("Pip", "")
         self.show_current_turn()
         self.set_busy(True)
         threading.Thread(target=self.worker, args=(text,), daemon=True).start()
 
+    def remember(self, fact: str):
+        """Save a fact and tell Pip about it right away. The model is not needed."""
+        try:
+            self.memory.add_fact(self.user_id, fact)
+            facts = self.memory.facts(self.user_id)
+        except sqlite3.Error as exc:
+            reply = f"I am sorry, I could not save that. [Error: {exc}]"
+        else:
+            self.chat.set_system_prompt(build_system_prompt(self.name, facts))
+            reply = f'I will remember this: "{fact}"'
+        self.say(reply)
+
+    def say(self, reply: str):
+        """Show a reply from Pip that did not come from the model."""
+        self.append("Pip", reply + "\n\n")
+        self.show_current_turn()
+
+    # Updating a fact takes three messages: ask to update, pick a fact by its
+    # number, then type the new version. The person picks the fact, not the
+    # model, so the wrong one is never changed by a bad guess.
+    def start_update(self):
+        try:
+            facts = self.memory.facts(self.user_id)
+        except sqlite3.Error as exc:
+            self.say(f"I am sorry, I could not read your facts. [Error: {exc}]")
+            return
+        if not facts:
+            self.say("I have not saved anything about you yet. To save something, "
+                     'start with "Remember that".')
+            return
+        lines = "\n".join(f"{i}. {fact}" for i, fact in enumerate(facts, 1))
+        self.say(f"Here is what I know about you:\n\n{lines}\n\n"
+                 'Which one should I change? Type its number, or type "cancel".')
+        self.next_step = lambda text: self.pick_fact(facts, text)
+
+    def continue_update(self, text: str):
+        if text.lower().rstrip(".!") in ("cancel", "stop", "never mind", "nevermind"):
+            self.next_step = None
+            self.say("Okay, I did not change anything.")
+        else:
+            self.next_step(text)
+
+    def pick_fact(self, facts: list[str], text: str):
+        match = re.fullmatch(r"(?:number\s*)?([0-9]+)\.?", text, re.IGNORECASE)
+        number = int(match.group(1)) if match else 0
+        if not 1 <= number <= len(facts):
+            self.say(f"Please type a number from 1 to {len(facts)}, "
+                     'or type "cancel" to stop.')
+            return
+        old = facts[number - 1]
+        self.say(f'Right now I have: "{old}"\n\n'
+                 'What should it say instead? Type the whole new sentence, or type "cancel".')
+        self.next_step = lambda new: self.change_fact(old, new)
+
+    def change_fact(self, old: str, text: str):
+        self.next_step = None
+        new = fact_to_remember(text) or text.rstrip(".!?").strip()
+        if not new:
+            self.say("That was empty, so I did not change anything.")
+            return
+        try:
+            self.memory.update_fact(self.user_id, old, new)
+            facts = self.memory.facts(self.user_id)
+        except sqlite3.Error as exc:
+            self.say(f"I am sorry, I could not change that. [Error: {exc}]")
+            return
+        self.chat.set_system_prompt(build_system_prompt(self.name, facts))
+        reply = f'Done! I changed "{old}" to "{new}".'
+        # Put the change in the conversation too, so the model does not go by
+        # older messages that still mention the old fact.
+        self.chat.messages += [
+            {"role": "user", "content": f'Change "{old}" to "{new}".'},
+            {"role": "assistant", "content": reply},
+        ]
+        self.say(reply)
+
     def clear(self):
         if self.busy:
             return
+        self.next_step = None
         self.chat.reset()
         self.reset_history()
         self.start_turn()
@@ -353,7 +553,14 @@ class ChatWindow:
 
 def main():
     root = tk.Tk()
-    ChatWindow(root, OllamaChat(MODEL_NAME, OLLAMA_URL, SYSTEM_PROMPT))
+    memory = Memory(DB_PATH)
+
+    def start_chat(user_id: int, name: str, is_new: bool):
+        prompt = build_system_prompt(name, memory.facts(user_id))
+        chat = OllamaChat(MODEL_NAME, OLLAMA_URL, prompt)
+        ChatWindow(root, chat, memory, user_id, name, is_new)
+
+    WhoScreen(root, memory, start_chat)
     root.mainloop()
 
 
